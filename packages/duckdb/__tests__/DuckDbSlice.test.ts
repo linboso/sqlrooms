@@ -1482,32 +1482,99 @@ describe('DuckDbSlice', () => {
       }
     });
 
-    it('runs the refresh when a listener throws as it starts', async () => {
-      const {captured, connector, refreshStore} = createRefreshTestStore(
-        (real) => real.query,
+    it('returns the table it loaded when the refresh fails, not the one listed before', async () => {
+      let failRefresh = false;
+      const {refreshStore} = createRefreshTestStore(
+        (real) => (queryStr, options) => {
+          if (failRefresh && isRefreshPassStart(queryStr)) {
+            throw new Error('boom');
+          }
+          return real.query(queryStr, options);
+        },
       );
       const {db} = refreshStore.getState();
-      const unsubscribe = refreshStore.subscribe((state, previous) => {
-        if (
-          state.db.isRefreshingTableSchemas &&
-          !previous.db.isRefreshingTableSchemas
-        ) {
-          throw new Error('listener');
-        }
-      });
+      const columnNames = (table?: DataTable) =>
+        table?.columns.map((column) => column.name);
 
       try {
         await db.getConnector();
-        await connector.query('CREATE TABLE overlap AS SELECT 1::INT AS id');
+        await db.addTable('replaced', [{id: 1}]);
+        failRefresh = true;
+        const table = await db.addTable('replaced', [{name: 'a'}]);
 
-        expect(tableNames(await db.refreshTableSchemas())).toEqual(['overlap']);
-        expect(captured).toEqual([new Error('listener')]);
-        expect(refreshStore.getState().db.isRefreshingTableSchemas).toBe(false);
+        expect(columnNames(table)).toEqual(['name']);
+        // `db.tables` keeps the old entry until a refresh succeeds.
+        expect(columnNames(db.findTable('replaced'))).toEqual(['id']);
+
+        failRefresh = false;
+        await db.refreshTableSchemas();
+        expect(columnNames(db.findTable('replaced'))).toEqual(['name']);
       } finally {
-        unsubscribe();
         await db.destroy();
       }
     });
+
+    // Each row is one `set()` of a refresh pass.
+    it.each<
+      [
+        string,
+        (
+          db: DuckDbSliceState['db'],
+          previous: DuckDbSliceState['db'],
+        ) => boolean,
+      ]
+    >([
+      [
+        'as it starts',
+        (db, previous) =>
+          db.isRefreshingTableSchemas && !previous.isRefreshingTableSchemas,
+      ],
+      [
+        'as it stores the current schema',
+        (db, previous) => db.currentSchema !== previous.currentSchema,
+      ],
+      [
+        'as it stores the tables',
+        (db, previous) => db.dataVersion !== previous.dataVersion,
+      ],
+      [
+        'as it ends',
+        (db, previous) =>
+          !db.isRefreshingTableSchemas && previous.isRefreshingTableSchemas,
+      ],
+    ])(
+      'runs the refresh when a listener throws %s',
+      async (_, listenerThrows) => {
+        const {captured, connector, refreshStore} = createRefreshTestStore(
+          (real) => real.query,
+        );
+        const {db} = refreshStore.getState();
+        const unsubscribe = refreshStore.subscribe((state, previous) => {
+          if (listenerThrows(state.db, previous.db))
+            throw new Error('listener');
+        });
+
+        try {
+          await db.getConnector();
+          await connector.query('CREATE TABLE overlap AS SELECT 1::INT AS id');
+
+          expect(tableNames(await db.refreshTableSchemas())).toEqual([
+            'overlap',
+          ]);
+          expect(captured).toEqual([new Error('listener')]);
+          expect(refreshStore.getState().db).toMatchObject({
+            dataVersion: 1,
+            isRefreshingTableSchemas: false,
+          });
+          expect(tableNames(refreshStore.getState().db.tables)).toEqual([
+            'overlap',
+          ]);
+        } finally {
+          unsubscribe();
+          await db.destroy();
+        }
+      },
+    );
 
     it('reports a refresh as running as soon as it is requested', async () => {
       const {refreshStore} = createRefreshTestStore((real) => real.query);

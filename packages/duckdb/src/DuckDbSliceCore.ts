@@ -26,7 +26,7 @@ import {
 } from '@sqlrooms/room-store/core';
 import * as arrow from 'apache-arrow';
 import deepEquals from 'fast-deep-equal';
-import {produce} from 'immer';
+import {produce, type Draft} from 'immer';
 import {z} from 'zod';
 import type {StateCreator} from 'zustand/vanilla';
 import {
@@ -478,6 +478,21 @@ export function createDuckDbSlice({
       let queuedRefreshPass: Promise<DataTable[]> | null = null;
 
       /**
+       * `set()` for the refresh passes. The store keeps the new state before
+       * it calls its listeners, so a listener that throws does not fail the
+       * pass: the error is reported and the pass goes on.
+       */
+      const setInRefreshPass = (
+        recipe: (draft: Draft<BaseRoomStoreState & DuckDbSliceState>) => void,
+      ) => {
+        try {
+          set((state) => produce(state, recipe));
+        } catch (err) {
+          get().room.captureException(err);
+        }
+      };
+
+      /**
        * One refresh pass: load the catalog and commit it to the store. Each
        * pass commits and settles on its own, so a pass that fails cannot
        * change what the callers of another pass get.
@@ -496,12 +511,10 @@ export function createDuckDbSlice({
             currentDatabaseValue == null
               ? undefined
               : String(currentDatabaseValue);
-          set((state) =>
-            produce(state, (draft) => {
-              draft.db.currentSchema = currentSchema;
-              draft.db.currentDatabase = currentDatabase;
-            }),
-          );
+          setInRefreshPass((draft) => {
+            draft.db.currentSchema = currentSchema;
+            draft.db.currentDatabase = currentDatabase;
+          });
           const schemasWithTables = await loadSchemaCatalog(connector, {
             defaultDatabase: currentDatabase,
           });
@@ -526,15 +539,13 @@ export function createDuckDbSlice({
             !deepEquals(newTables, currentTables) ||
             !deepEquals(newSchemaTrees, currentSchemaTrees);
 
-          set((state) =>
-            produce(state, (draft) => {
-              if (tablesOrTreesChanged) {
-                draft.db.tables = newTables;
-                draft.db.schemaTrees = newSchemaTrees;
-              }
-              draft.db.dataVersion += 1;
-            }),
-          );
+          setInRefreshPass((draft) => {
+            if (tablesOrTreesChanged) {
+              draft.db.tables = newTables;
+              draft.db.schemaTrees = newSchemaTrees;
+            }
+            draft.db.dataVersion += 1;
+          });
           // The store keeps its objects when nothing changed; return those.
           return get().db.tables;
         } catch (err) {
@@ -544,11 +555,9 @@ export function createDuckDbSlice({
           // Go idle, unless a queued pass takes over once this one settles.
           // Until then `refreshPass` stays set, so new calls join that pass.
           if (!queuedRefreshPass) refreshPass = null;
-          set((state) =>
-            produce(state, (draft) => {
-              draft.db.isRefreshingTableSchemas = queuedRefreshPass !== null;
-            }),
-          );
+          setInRefreshPass((draft) => {
+            draft.db.isRefreshingTableSchemas = queuedRefreshPass !== null;
+          });
         }
       };
 
@@ -557,17 +566,9 @@ export function createDuckDbSlice({
         // the flag and asks for a refresh queues behind this pass and does
         // not start a second one next to it.
         refreshPass = Promise.resolve().then(runRefreshPass);
-        try {
-          set((state) =>
-            produce(state, (draft) => {
-              draft.db.isRefreshingTableSchemas = true;
-            }),
-          );
-        } catch (err) {
-          // A listener threw. The pass is already scheduled, so its callers
-          // still get its result.
-          get().room.captureException(err);
-        }
+        setInRefreshPass((draft) => {
+          draft.db.isRefreshingTableSchemas = true;
+        });
         return refreshPass;
       };
 
@@ -956,10 +957,14 @@ export function createDuckDbSlice({
             }
             // The refresh starts after the table exists, so it lists the table
             // unless the table filter hides it or the refresh fails.
-            await get().db.refreshTableSchemas();
+            const refreshedTables = await get().db.refreshTableSchemas();
             // Look up the table that was loaded: `qualifiedName` has no schema
-            // before the first refresh.
-            return get().db.findTable(newTable.table) ?? newTable;
+            // before the first refresh. A failed refresh lists nothing, and
+            // `db.tables` can then still hold an older table of this name.
+            const listedTable = get().db.findTable(newTable.table);
+            return listedTable && refreshedTables.includes(listedTable)
+              ? listedTable
+              : newTable;
           },
 
           async setTableRowCount(tableName, rowCount) {
